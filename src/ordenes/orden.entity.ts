@@ -1,0 +1,57 @@
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  JoinColumn,
+  ManyToOne,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+} from 'typeorm';
+import { Evento } from '../eventos/evento.entity.js';
+
+export enum EstadoOrden {
+  Pendiente = 'pendiente',
+  Pagada = 'pagada',
+  Cancelada = 'cancelada',
+}
+
+@Entity('ordenes')
+export class Orden {
+  @PrimaryGeneratedColumn('uuid')
+  id: string;
+
+  @Column({ name: 'evento_id', type: 'int' })
+  eventoId: number;
+
+  @ManyToOne(() => Evento, { nullable: false, onDelete: 'RESTRICT' })
+  @JoinColumn({ name: 'evento_id' })
+  evento: Evento;
+
+  @Column({ name: 'nombre_comprador', type: 'varchar', length: 150 })
+  nombreComprador: string;
+
+  @Column({ name: 'correo_comprador', type: 'varchar', length: 254 })
+  correoComprador: string;
+
+  @Column({ type: 'int', unsigned: true })
+  cantidad: number;
+
+  @Column({ name: 'precio_unitario_centavos', type: 'int', unsigned: true })
+  precioUnitarioCentavos: number;
+
+  @Column({ name: 'total_centavos', type: 'int', unsigned: true })
+  totalCentavos: number;
+
+  @Column({
+    type: 'enum',
+    enum: EstadoOrden,
+    default: EstadoOrden.Pendiente,
+  })
+  estado: EstadoOrden;
+
+  @CreateDateColumn({ name: 'creado_en' })
+  creadoEn: Date;
+
+  @UpdateDateColumn({ name: 'actualizado_en' })
+  actualizadoEn: Date;
+}
