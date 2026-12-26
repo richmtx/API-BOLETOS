@@ -25,5 +25,6 @@ import { PagosService } from './pagos.service.js';
       },
     },
   ],
+  exports: [Stripe],
 })
 export class PagosModule {}

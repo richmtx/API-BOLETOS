@@ -6,6 +6,7 @@ import { AppService } from './app.service.js';
 import { EventosModule } from './eventos/eventos.module.js';
 import { OrdenesModule } from './ordenes/ordenes.module.js';
 import { PagosModule } from './pagos/pagos.module.js';
+import { WebhooksModule } from './webhooks/webhooks.module.js';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { PagosModule } from './pagos/pagos.module.js';
     EventosModule,
     OrdenesModule,
     PagosModule,
+    WebhooksModule,
   ],
   controllers: [AppController],
   providers: [AppService],
