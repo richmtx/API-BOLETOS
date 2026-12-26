@@ -1,3 +1,4 @@
+import { Exclude } from 'class-transformer';
 import {
   Column,
   CreateDateColumn,
@@ -48,6 +49,16 @@ export class Orden {
     default: EstadoOrden.Pendiente,
   })
   estado: EstadoOrden;
+
+  @Exclude({ toPlainOnly: true })
+  @Column({
+    name: 'stripe_session_id',
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+    unique: true,
+  })
+  stripeSessionId: string | null;
 
   @CreateDateColumn({ name: 'creado_en' })
   creadoEn: Date;
