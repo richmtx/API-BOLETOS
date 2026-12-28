@@ -1,23 +1,48 @@
 import {
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
+import { codigoDeError } from '../comun/codigo-de-error.js';
 import { Evento } from '../eventos/evento.entity.js';
+import { ExpiracionesService } from '../expiraciones/expiraciones.service.js';
 import { CrearOrdenDto } from './dto/crear-orden.dto.js';
+import { leerMinutosExpiracion } from './minutos-expiracion.js';
 import { EstadoOrden, Orden } from './orden.entity.js';
 
 @Injectable()
 export class OrdenesService {
+  private readonly logger = new Logger(OrdenesService.name);
+  private readonly minutosExpiracion: number;
+
   constructor(
     private readonly dataSource: DataSource,
     @InjectRepository(Orden)
     private readonly ordenesRepositorio: Repository<Orden>,
-  ) {}
+    private readonly expiracionesService: ExpiracionesService,
+    config: ConfigService,
+  ) {
+    this.minutosExpiracion = leerMinutosExpiracion(config);
+  }
 
-  crear(datos: CrearOrdenDto): Promise<Orden> {
+  async crear(datos: CrearOrdenDto): Promise<Orden> {
+    const orden = await this.guardar(datos);
+    try {
+      await this.expiracionesService.programar(orden);
+    } catch (error) {
+      // La orden ya existe y es válida: la revisión periódica la expirará.
+      this.logger.warn(
+        `No se pudo programar la expiración de la orden ${orden.id}: ${codigoDeError(error)}`,
+      );
+    }
+    return orden;
+  }
+
+  private guardar(datos: CrearOrdenDto): Promise<Orden> {
     return this.dataSource.transaction(async (manager) => {
       const evento = await manager.findOne(Evento, {
         where: { id: datos.eventoId },
@@ -54,6 +79,7 @@ export class OrdenesService {
         precioUnitarioCentavos: evento.precioCentavos,
         totalCentavos,
         estado: EstadoOrden.Pendiente,
+        expiraEn: new Date(Date.now() + this.minutosExpiracion * 60_000),
       });
       return manager.save(orden);
     });

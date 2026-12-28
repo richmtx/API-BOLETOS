@@ -3,6 +3,7 @@ import {
   Column,
   CreateDateColumn,
   Entity,
+  Index,
   JoinColumn,
   ManyToOne,
   PrimaryGeneratedColumn,
@@ -17,6 +18,7 @@ export enum EstadoOrden {
 }
 
 @Entity('ordenes')
+@Index(['estado', 'expiraEn'])
 export class Orden {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -63,6 +65,15 @@ export class Orden {
   @Exclude({ toPlainOnly: true })
   @Column({ name: 'correo_enviado_en', type: 'datetime', nullable: true })
   correoEnviadoEn: Date | null;
+
+  // Null en las órdenes anteriores a esta columna: esas nunca se expiran.
+  @Column({
+    name: 'expira_en',
+    type: 'datetime',
+    precision: 3,
+    nullable: true,
+  })
+  expiraEn: Date | null;
 
   @CreateDateColumn({ name: 'creado_en' })
   creadoEn: Date;

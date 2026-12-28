@@ -1,8 +1,10 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { Evento } from '../eventos/evento.entity.js';
+import { ExpiracionesService } from '../expiraciones/expiraciones.service.js';
 import { CrearOrdenDto } from './dto/crear-orden.dto.js';
 import { EstadoOrden, Orden } from './orden.entity.js';
 import { OrdenesService } from './ordenes.service.js';
@@ -42,6 +44,8 @@ describe('OrdenesService', () => {
     ),
   };
   const repositorio = { findOneBy: vi.fn() };
+  const expiraciones = { programar: vi.fn() };
+  const config = { get: () => '30' };
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -50,6 +54,8 @@ describe('OrdenesService', () => {
         OrdenesService,
         { provide: DataSource, useValue: dataSource },
         { provide: getRepositoryToken(Orden), useValue: repositorio },
+        { provide: ExpiracionesService, useValue: expiraciones },
+        { provide: ConfigService, useValue: config },
       ],
     }).compile();
     servicio = modulo.get(OrdenesService);
@@ -81,12 +87,42 @@ describe('OrdenesService', () => {
     });
   });
 
+  it('guarda la hora de vencimiento y la programa al terminar la transacción', async () => {
+    const ahora = Date.now();
+    manager.findOne.mockResolvedValue(eventoDePrueba());
+    dataSource.transaction.mockImplementationOnce(async (trabajo) => {
+      const guardada = await trabajo(manager);
+      expect(expiraciones.programar).not.toHaveBeenCalled();
+      return guardada;
+    });
+    const orden = await servicio.crear(datosOrden());
+
+    const minutos = (orden.expiraEn!.getTime() - ahora) / 60_000;
+    expect(minutos).toBeGreaterThanOrEqual(30);
+    expect(minutos).toBeLessThan(30.1);
+    expect(expiraciones.programar).toHaveBeenCalledExactlyOnceWith(orden);
+  });
+
+  it('crea la orden aunque Redis falle, y registra una advertencia', async () => {
+    const advertencia = vi
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => {});
+    manager.findOne.mockResolvedValue(eventoDePrueba());
+    expiraciones.programar.mockRejectedValueOnce(new Error('sin conexión'));
+    await expect(servicio.crear(datosOrden())).resolves.toMatchObject({
+      id: 'uuid-de-prueba',
+    });
+    expect(advertencia).toHaveBeenCalledTimes(1);
+    advertencia.mockRestore();
+  });
+
   it('responde 404 si el evento no existe', async () => {
     manager.findOne.mockResolvedValue(null);
     await expect(servicio.crear(datosOrden())).rejects.toBeInstanceOf(
       NotFoundException,
     );
     expect(manager.save).not.toHaveBeenCalled();
+    expect(expiraciones.programar).not.toHaveBeenCalled();
   });
 
   it('responde 409 si el evento ya pasó', async () => {

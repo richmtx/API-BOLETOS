@@ -6,6 +6,7 @@ import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { CorreosModule } from './correos/correos.module.js';
 import { EventosModule } from './eventos/eventos.module.js';
+import { ExpiracionesModule } from './expiraciones/expiraciones.module.js';
 import { OrdenesModule } from './ordenes/ordenes.module.js';
 import { PagosModule } from './pagos/pagos.module.js';
 import { WebhooksModule } from './webhooks/webhooks.module.js';
@@ -52,6 +53,7 @@ import { WebhooksModule } from './webhooks/webhooks.module.js';
     }),
     CorreosModule,
     EventosModule,
+    ExpiracionesModule,
     OrdenesModule,
     PagosModule,
     WebhooksModule,

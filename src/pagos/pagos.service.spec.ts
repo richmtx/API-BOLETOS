@@ -22,6 +22,7 @@ const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
     precioUnitarioCentavos: 25000,
     estado: EstadoOrden.Pendiente,
     stripeSessionId: null,
+    expiraEn: new Date(Date.now() + unDiaEnMs),
     evento: {
       id: 7,
       nombre: 'Concierto de prueba',
@@ -30,16 +31,31 @@ const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
     ...cambios,
   }) as Orden;
 
+// La consulta solo guarda la sesión si la orden sigue pendiente y sin vencer.
+const vigente = [
+  {
+    id: ordenId,
+    estado: EstadoOrden.Pendiente,
+    expiraEn: expect.objectContaining({ type: 'moreThan' }),
+  },
+  {
+    id: ordenId,
+    estado: EstadoOrden.Pendiente,
+    expiraEn: expect.objectContaining({ type: 'isNull' }),
+  },
+];
+
 describe('PagosService', () => {
   let servicio: PagosService;
   const repositorio = { findOne: vi.fn(), update: vi.fn() };
-  const sesiones = { create: vi.fn(), retrieve: vi.fn() };
+  const sesiones = { create: vi.fn(), retrieve: vi.fn(), expire: vi.fn() };
   const config = {
     get: (_clave: string, porDefecto: string) => porDefecto,
   };
 
   beforeEach(async () => {
     vi.resetAllMocks();
+    repositorio.update.mockResolvedValue({ affected: 1 });
     const modulo = await Test.createTestingModule({
       providers: [
         PagosService,
@@ -86,7 +102,7 @@ describe('PagosService', () => {
       { idempotencyKey: `${ordenId}-inicial` },
     );
     expect(sesiones.retrieve).not.toHaveBeenCalled();
-    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(ordenId, {
+    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(vigente, {
       stripeSessionId: 'cs_nueva',
     });
   });
@@ -145,7 +161,7 @@ describe('PagosService', () => {
     expect(sesiones.create).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
       idempotencyKey: `${ordenId}-cs_expirada`,
     });
-    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(ordenId, {
+    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(vigente, {
       stripeSessionId: 'cs_nueva',
     });
   });
@@ -158,6 +174,50 @@ describe('PagosService', () => {
         ConflictException,
       );
       expect(sesiones.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('responde 409 si la orden ya venció, aunque siga pendiente', async () => {
+    repositorio.findOne.mockResolvedValue(
+      ordenDePrueba({
+        stripeSessionId: 'cs_abierta',
+        expiraEn: new Date(Date.now() - 1),
+      }),
+    );
+    await expect(servicio.crear(ordenId)).rejects.toThrow(
+      new ConflictException(
+        'La orden ya venció. Crea una nueva para comprar tus boletos',
+      ),
+    );
+    expect(sesiones.retrieve).not.toHaveBeenCalled();
+    expect(sesiones.create).not.toHaveBeenCalled();
+  });
+
+  it('permite pagar una orden antigua sin hora de vencimiento', async () => {
+    repositorio.findOne.mockResolvedValue(ordenDePrueba({ expiraEn: null }));
+    sesiones.create.mockResolvedValue({ id: 'cs_nueva', url: 'url-nueva' });
+    await expect(servicio.crear(ordenId)).resolves.toEqual({
+      url: 'url-nueva',
+    });
+  });
+
+  it.each([
+    ['', () => sesiones.expire.mockResolvedValue({ status: 'expired' })],
+    [
+      ', aunque no se pueda cerrar',
+      () => sesiones.expire.mockRejectedValue(new Error('detalle interno')),
+    ],
+  ])(
+    'cierra la sesión nueva y responde 409 si la orden venció mientras tanto%s',
+    async (_caso, prepararCierre) => {
+      repositorio.findOne.mockResolvedValue(ordenDePrueba());
+      repositorio.update.mockResolvedValue({ affected: 0 });
+      sesiones.create.mockResolvedValue({ id: 'cs_nueva', url: 'url-nueva' });
+      prepararCierre();
+      await expect(servicio.crear(ordenId)).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(sesiones.expire).toHaveBeenCalledExactlyOnceWith('cs_nueva');
     },
   );
 
