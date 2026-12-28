@@ -9,18 +9,22 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import Stripe from 'stripe';
 import { IsNull, MoreThan, Repository } from 'typeorm';
+import { leerUrlFrontend } from '../comun/url-frontend.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 
 @Injectable()
 export class PagosService {
   private readonly logger = new Logger(PagosService.name);
+  private readonly urlFrontend: string;
 
   constructor(
     @InjectRepository(Orden)
     private readonly ordenesRepositorio: Repository<Orden>,
     private readonly stripe: Stripe,
-    private readonly config: ConfigService,
-  ) {}
+    config: ConfigService,
+  ) {
+    this.urlFrontend = leerUrlFrontend(config);
+  }
 
   async crear(ordenId: string): Promise<{ url: string }> {
     const orden = await this.buscarOrden(ordenId);
@@ -106,9 +110,7 @@ export class PagosService {
   }
 
   private crearSesion(orden: Orden): Promise<Stripe.Checkout.Session> {
-    const appUrl = this.config.get<string>('APP_URL', 'http://localhost:3000');
-    // Temporal: mientras no hay front, Stripe regresa a la consulta de la orden.
-    const urlOrden = `${appUrl}/ordenes/${orden.id}`;
+    const urlOrden = `${this.urlFrontend}/ordenes/${orden.id}`;
 
     return this.llamarStripe(() =>
       this.stripe.checkout.sessions.create(
@@ -129,8 +131,8 @@ export class PagosService {
           client_reference_id: orden.id,
           metadata: { ordenId: orden.id },
           locale: 'es-419',
-          success_url: urlOrden,
-          cancel_url: urlOrden,
+          success_url: `${urlOrden}?pago=exitoso`,
+          cancel_url: `${urlOrden}?pago=cancelado`,
         },
         // Dos peticiones simultáneas comparten la llave y reciben la misma sesión.
         {

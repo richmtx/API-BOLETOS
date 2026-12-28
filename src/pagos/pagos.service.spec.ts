@@ -77,7 +77,7 @@ describe('PagosService', () => {
       url: 'url-nueva',
     });
 
-    const urlOrden = `http://localhost:3000/ordenes/${ordenId}`;
+    const urlOrden = `http://localhost:4200/ordenes/${ordenId}`;
     expect(sesiones.create).toHaveBeenCalledExactlyOnceWith(
       {
         mode: 'payment',
@@ -96,8 +96,8 @@ describe('PagosService', () => {
         client_reference_id: ordenId,
         metadata: { ordenId },
         locale: 'es-419',
-        success_url: urlOrden,
-        cancel_url: urlOrden,
+        success_url: `${urlOrden}?pago=exitoso`,
+        cancel_url: `${urlOrden}?pago=cancelado`,
       },
       { idempotencyKey: `${ordenId}-inicial` },
     );

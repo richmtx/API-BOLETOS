@@ -1,6 +1,6 @@
 import type { SendMailOptions } from 'nodemailer';
 import QRCode from 'qrcode';
-import type { Boleto } from '../boletos/boleto.entity.js';
+import type { BoletoNumerado } from '../boletos/listar-boletos.js';
 import type { Orden } from '../ordenes/orden.entity.js';
 
 const FUENTE = "'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
@@ -55,15 +55,15 @@ type Contenido = Pick<
 
 export async function crearCorreoBoletos(
   orden: Orden,
-  boletos: Boleto[],
+  boletos: BoletoNumerado[],
 ): Promise<Contenido> {
   const { evento } = orden;
   const total = boletos.length;
-  const tarjetas = boletos.map((boleto, indice) => ({
-    titulo: `Boleto ${indice + 1} de ${total}`,
-    codigo: boleto.codigo,
-    archivo: `boleto-${indice + 1}.png`,
-    cid: `boleto-${indice + 1}-${orden.id}@boletera.local`,
+  const tarjetas = boletos.map(({ numero, codigo }) => ({
+    titulo: `Boleto ${numero} de ${total}`,
+    codigo,
+    archivo: `boleto-${numero}.png`,
+    cid: `boleto-${numero}-${orden.id}@boletera.local`,
   }));
   const detalles: [string, string][] = [
     ['Fecha', formatoFecha.format(evento.fecha)],

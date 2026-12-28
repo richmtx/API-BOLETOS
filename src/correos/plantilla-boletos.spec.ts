@@ -1,4 +1,3 @@
-import type { Boleto } from '../boletos/boleto.entity.js';
 import type { Orden } from '../ordenes/orden.entity.js';
 import { crearCorreoBoletos, escaparHtml } from './plantilla-boletos.js';
 
@@ -17,9 +16,9 @@ const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
   }) as Orden;
 
 const boletos = [
-  { codigo: 'BOL-AAAA-BBBB-CCCC' },
-  { codigo: 'BOL-DDDD-EEEE-FFFF' },
-] as Boleto[];
+  { numero: 1, codigo: 'BOL-AAAA-BBBB-CCCC' },
+  { numero: 2, codigo: 'BOL-DDDD-EEEE-FFFF' },
+];
 
 describe('escaparHtml', () => {
   it('escapa los caracteres especiales de HTML', () => {
@@ -74,7 +73,7 @@ describe('crearCorreoBoletos', () => {
     orden.evento.nombre = '<img src=x onerror="alert(2)">';
     orden.evento.lugar = '</td><a href="http://malo.test">aquí</a>';
     const { html } = await crearCorreoBoletos(orden, [
-      { codigo: '<b>código</b>' } as Boleto,
+      { numero: 1, codigo: '<b>código</b>' },
     ]);
     expect(html).not.toMatch(/<script|<img src=x|<a |<b>/);
     expect(html).toContain('Hola, &lt;script&gt;alert(1)&lt;/script&gt;:');

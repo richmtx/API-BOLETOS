@@ -11,6 +11,7 @@ import type { Job, Queue } from 'bullmq';
 import type { Transporter } from 'nodemailer';
 import { Repository } from 'typeorm';
 import { Boleto } from '../boletos/boleto.entity.js';
+import { listarBoletos } from '../boletos/listar-boletos.js';
 import { codigoDeError } from '../comun/codigo-de-error.js';
 import { Orden } from '../ordenes/orden.entity.js';
 import { COLA_CORREOS, CorreoBoletos } from './correos.cola.js';
@@ -91,11 +92,7 @@ export class CorreosProcessor extends WorkerHost implements OnModuleDestroy {
     });
     if (orden.correoEnviadoEn) return;
 
-    const boletos = await this.boletosRepositorio.find({
-      where: { ordenId },
-      // Un orden estable mantiene la numeración de los boletos en cada intento.
-      order: { id: 'ASC' },
-    });
+    const boletos = await listarBoletos(this.boletosRepositorio, ordenId);
 
     await this.transporte.sendMail({
       ...(await crearCorreoBoletos(orden, boletos)),

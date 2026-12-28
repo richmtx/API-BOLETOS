@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
+import { BoletosModule } from './boletos/boletos.module.js';
 import { CorreosModule } from './correos/correos.module.js';
 import { EventosModule } from './eventos/eventos.module.js';
 import { ExpiracionesModule } from './expiraciones/expiraciones.module.js';
@@ -51,6 +52,7 @@ import { WebhooksModule } from './webhooks/webhooks.module.js';
         };
       },
     }),
+    BoletosModule,
     CorreosModule,
     EventosModule,
     ExpiracionesModule,
