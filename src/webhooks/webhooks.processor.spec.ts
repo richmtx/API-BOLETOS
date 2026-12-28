@@ -3,6 +3,8 @@ import { Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Job } from 'bullmq';
 import { DataSource, QueryFailedError } from 'typeorm';
+import { Boleto } from '../boletos/boleto.entity.js';
+import { CorreosService } from '../correos/correos.service.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { ResultadoWebhook, WebhookEvento } from './webhook-evento.entity.js';
 import { AvisoPago, COLA_WEBHOOKS } from './webhooks.cola.js';
@@ -13,6 +15,7 @@ const ordenId = '11111111-1111-4111-8111-111111111111';
 const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
   ({
     id: ordenId,
+    cantidad: 2,
     totalCentavos: 50000,
     estado: EstadoOrden.Pendiente,
     stripeSessionId: 'cs_prueba',
@@ -49,6 +52,7 @@ describe('WebhooksProcessor', () => {
   let procesador: WebhooksProcessor;
   const manager = { insert: vi.fn(), findOne: vi.fn(), update: vi.fn() };
   const dataSource = { transaction: vi.fn() };
+  const correosService = { encolarSiFalta: vi.fn() };
   const conexionCola = { client: { status: 'ready' }, close: vi.fn() };
   const conexionWorker = { close: vi.fn() };
   let advertencia: ReturnType<typeof vi.spyOn>;
@@ -69,6 +73,7 @@ describe('WebhooksProcessor', () => {
       providers: [
         WebhooksProcessor,
         { provide: DataSource, useValue: dataSource },
+        { provide: CorreosService, useValue: correosService },
         {
           provide: getQueueToken(COLA_WEBHOOKS),
           useValue: { getBackend: () => conexionCola },
@@ -85,7 +90,7 @@ describe('WebhooksProcessor', () => {
     await procesador.process(trabajoDePrueba());
 
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
-    expect(manager.insert).toHaveBeenCalledExactlyOnceWith(WebhookEvento, {
+    expect(manager.insert).toHaveBeenCalledWith(WebhookEvento, {
       id: 'evt_prueba',
       tipo: 'checkout.session.completed',
       ordenId,
@@ -101,13 +106,58 @@ describe('WebhooksProcessor', () => {
     expect(advertencia).not.toHaveBeenCalled();
   });
 
-  it('no hace nada más si el aviso ya estaba registrado', async () => {
+  it('crea los boletos en la transacción y encola el correo al terminarla', async () => {
+    manager.findOne.mockResolvedValue(ordenDePrueba());
+    dataSource.transaction.mockImplementation(
+      async (trabajo: (m: typeof manager) => unknown) => {
+        const resultado = await trabajo(manager);
+        expect(manager.insert).toHaveBeenLastCalledWith(Boleto, [
+          { ordenId, codigo: expect.any(String) },
+          { ordenId, codigo: expect.any(String) },
+        ]);
+        expect(correosService.encolarSiFalta).not.toHaveBeenCalled();
+        return resultado;
+      },
+    );
+    await procesador.process(trabajoDePrueba());
+    expect(manager.insert).toHaveBeenCalledTimes(2);
+    expect(correosService.encolarSiFalta).toHaveBeenCalledExactlyOnceWith(
+      ordenId,
+    );
+  });
+
+  it('no encola el correo si no se pudieron crear los boletos', async () => {
+    manager.findOne.mockResolvedValue(ordenDePrueba());
+    manager.insert
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(errorMysql('ER_LOCK_DEADLOCK'));
+    await expect(procesador.process(trabajoDePrueba())).rejects.toThrow(
+      'No se pudo procesar el aviso: ER_LOCK_DEADLOCK',
+    );
+    expect(correosService.encolarSiFalta).not.toHaveBeenCalled();
+  });
+
+  it('lanza un error si no se pudo encolar el correo, solo con su código', async () => {
+    manager.findOne.mockResolvedValue(ordenDePrueba());
+    correosService.encolarSiFalta.mockRejectedValue(
+      Object.assign(new Error('dato-privado'), { code: 'ECONNREFUSED' }),
+    );
+    await expect(procesador.process(trabajoDePrueba())).rejects.toThrow(
+      'No se pudo encolar el correo: ECONNREFUSED',
+    );
+  });
+
+  it('con un aviso repetido no cambia nada, pero sí revisa el correo', async () => {
     manager.insert.mockRejectedValue(errorMysql('ER_DUP_ENTRY'));
     await expect(
       procesador.process(trabajoDePrueba()),
     ).resolves.toBeUndefined();
     expect(manager.findOne).not.toHaveBeenCalled();
     expect(manager.update).not.toHaveBeenCalled();
+    expect(manager.insert).toHaveBeenCalledTimes(1);
+    expect(correosService.encolarSiFalta).toHaveBeenCalledExactlyOnceWith(
+      ordenId,
+    );
   });
 
   it('no cambia una orden que ya estaba pagada', async () => {

@@ -7,6 +7,9 @@ import {
 import { Logger, OnModuleDestroy } from '@nestjs/common';
 import type { Job, Queue } from 'bullmq';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { crearBoletos } from '../boletos/crear-boletos.js';
+import { codigoDeError } from '../comun/codigo-de-error.js';
+import { CorreosService } from '../correos/correos.service.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { ResultadoWebhook, WebhookEvento } from './webhook-evento.entity.js';
 import { AvisoPago, COLA_WEBHOOKS } from './webhooks.cola.js';
@@ -19,6 +22,7 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
     private readonly dataSource: DataSource,
     @InjectQueue(COLA_WEBHOOKS)
     private readonly cola: Queue<AvisoPago>,
+    private readonly correosService: CorreosService,
   ) {
     super();
   }
@@ -45,14 +49,26 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
     } catch (error) {
       // BullMQ guarda el error en Redis: el original puede traer datos de la
       // consulta o de la conexión, así que solo se conserva su código.
-      throw new Error(
-        `No se pudo procesar el aviso: ${this.codigoDeError(error)}`,
-      );
+      throw new Error(`No se pudo procesar el aviso: ${codigoDeError(error)}`);
     }
 
     // Un rechazo es un trabajo terminado: reintentarlo daría el mismo resultado.
     if (motivoRechazo) {
       this.logger.warn(`Aviso ${aviso.id} rechazado: ${motivoRechazo}`);
+    }
+
+    // También con un aviso repetido: si antes se guardó el pago pero no se pudo
+    // encolar el correo, el reintento llega hasta aquí y lo encola.
+    if (aviso.ordenId) {
+      await this.encolarCorreo(aviso.ordenId);
+    }
+  }
+
+  private async encolarCorreo(ordenId: string): Promise<void> {
+    try {
+      await this.correosService.encolarSiFalta(ordenId);
+    } catch (error) {
+      throw new Error(`No se pudo encolar el correo: ${codigoDeError(error)}`);
     }
   }
 
@@ -94,7 +110,7 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
       // La llave primaria garantiza que un aviso repetido no se procese dos veces.
       if (
         error instanceof QueryFailedError &&
-        this.codigoDeError(error) === 'ER_DUP_ENTRY'
+        codigoDeError(error) === 'ER_DUP_ENTRY'
       ) {
         return null;
       }
@@ -119,6 +135,7 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
 
     if (orden?.estado === EstadoOrden.Pendiente) {
       await manager.update(Orden, orden.id, { estado: EstadoOrden.Pagada });
+      await crearBoletos(manager, orden);
     }
     return null;
   }
@@ -141,13 +158,5 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
       return 'La orden está cancelada';
     }
     return null;
-  }
-
-  private codigoDeError(error: unknown): string {
-    // Sin conexión con MySQL, el código viene en el error y no en driverError.
-    const origen =
-      error instanceof QueryFailedError ? error.driverError : error;
-    const codigo = (origen as { code?: unknown } | null)?.code;
-    return typeof codigo === 'string' ? codigo : 'error inesperado';
   }
 }

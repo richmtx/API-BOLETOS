@@ -60,6 +60,10 @@ export class Orden {
   })
   stripeSessionId: string | null;
 
+  @Exclude({ toPlainOnly: true })
+  @Column({ name: 'correo_enviado_en', type: 'datetime', nullable: true })
+  correoEnviadoEn: Date | null;
+
   @CreateDateColumn({ name: 'creado_en' })
   creadoEn: Date;
 
