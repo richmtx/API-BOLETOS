@@ -25,6 +25,8 @@ async function bootstrap() {
         ),
     }),
   );
+  // Al apagar, el worker termina el trabajo en curso antes de cerrar.
+  app.enableShutdownHooks();
   await app.listen(process.env.PORT ?? 3000);
 }
 await bootstrap();

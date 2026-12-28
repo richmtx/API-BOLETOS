@@ -1,3 +1,4 @@
+import { InjectQueue } from '@nestjs/bullmq';
 import {
   BadRequestException,
   Injectable,
@@ -5,10 +6,9 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Job, Queue } from 'bullmq';
 import Stripe from 'stripe';
-import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
-import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
-import { ResultadoWebhook, WebhookEvento } from './webhook-evento.entity.js';
+import { AvisoPago, COLA_WEBHOOKS } from './webhooks.cola.js';
 
 const LARGO_ID_ORDEN = 36;
 
@@ -18,7 +18,8 @@ export class WebhooksService {
   private readonly secreto: string;
 
   constructor(
-    private readonly dataSource: DataSource,
+    @InjectQueue(COLA_WEBHOOKS)
+    private readonly cola: Queue<AvisoPago>,
     private readonly stripe: Stripe,
     config: ConfigService,
   ) {
@@ -28,9 +29,12 @@ export class WebhooksService {
         'STRIPE_WEBHOOK_SECRET debe empezar con whsec_. La API se detuvo porque no podría verificar los avisos de Stripe.',
       );
     }
+    this.cola.on('error', (error) =>
+      this.logger.error(`Error en la cola: ${this.describirError(error)}`),
+    );
   }
 
-  async procesar(cuerpo?: Buffer, firma?: string): Promise<void> {
+  async recibir(cuerpo?: Buffer, firma?: string): Promise<void> {
     const aviso = this.verificarFirma(cuerpo, firma);
 
     if (
@@ -41,20 +45,26 @@ export class WebhooksService {
     }
 
     const sesion = aviso.data.object;
-    let motivoRechazo: string | null;
-    try {
-      motivoRechazo = await this.dataSource.transaction((manager) =>
-        this.registrarPago(manager, aviso, sesion),
-      );
-    } catch (error) {
-      const codigo = this.codigoMysql(error) ?? 'error inesperado';
-      this.logger.error(`No se pudo procesar el aviso ${aviso.id}: ${codigo}`);
-      // Con un 500, Stripe vuelve a mandar el aviso.
-      throw new InternalServerErrorException('No se pudo procesar el aviso');
-    }
+    // Un id más largo no puede ser de una orden y no cabría en la columna.
+    const referencia = sesion.client_reference_id;
+    const ordenId =
+      referencia && referencia.length <= LARGO_ID_ORDEN ? referencia : null;
 
-    if (motivoRechazo) {
-      this.logger.warn(`Aviso ${aviso.id} rechazado: ${motivoRechazo}`);
+    try {
+      await this.encolar({
+        id: aviso.id,
+        tipo: aviso.type,
+        sesionId: sesion.id,
+        ordenId,
+        montoTotal: sesion.amount_total,
+        moneda: sesion.currency,
+      });
+    } catch (error) {
+      this.logger.error(
+        `No se pudo encolar el aviso ${aviso.id}: ${this.describirError(error)}`,
+      );
+      // Con un 500, Stripe vuelve a mandar el aviso.
+      throw new InternalServerErrorException('No se pudo recibir el aviso');
     }
   }
 
@@ -69,75 +79,29 @@ export class WebhooksService {
     }
   }
 
-  /** Devuelve el motivo si el aviso se rechazó, o null si se procesó o ya existía. */
-  private async registrarPago(
-    manager: EntityManager,
-    aviso: Stripe.Event,
-    sesion: Stripe.Checkout.Session,
-  ): Promise<string | null> {
-    // Un id más largo no puede ser de una orden y no cabría en la columna.
-    const referencia = sesion.client_reference_id;
-    const ordenId =
-      referencia && referencia.length <= LARGO_ID_ORDEN ? referencia : null;
+  private async encolar(aviso: AvisoPago): Promise<void> {
+    // Si el jobId ya existe, BullMQ no agrega nada y devuelve ese mismo id.
+    const trabajo = await this.cola.add(aviso.tipo, aviso, { jobId: aviso.id });
+    if (await trabajo.isFailed()) {
+      await this.reiniciar(trabajo);
+    }
+  }
 
+  private async reiniciar(trabajo: Job<AvisoPago>): Promise<void> {
     try {
-      await manager.insert(WebhookEvento, {
-        id: aviso.id,
-        tipo: aviso.type,
-        ordenId,
-        resultado: ResultadoWebhook.Procesado,
+      await trabajo.retry('failed', {
+        resetAttemptsMade: true,
+        resetAttemptsStarted: true,
       });
     } catch (error) {
-      // La llave primaria garantiza que un aviso repetido no se procese dos veces.
-      if (this.codigoMysql(error) === 'ER_DUP_ENTRY') return null;
-      throw error;
+      // Otro aviso igual pudo reiniciarlo al mismo tiempo: ya no está fallido.
+      if (await trabajo.isFailed()) throw error;
     }
-
-    const orden = ordenId
-      ? await manager.findOne(Orden, {
-          where: { id: ordenId },
-          lock: { mode: 'pessimistic_write' },
-        })
-      : null;
-
-    const motivo = this.motivoDeRechazo(orden, sesion);
-    if (motivo) {
-      await manager.update(WebhookEvento, aviso.id, {
-        resultado: ResultadoWebhook.Rechazado,
-        detalle: motivo,
-      });
-      return motivo;
-    }
-
-    if (orden?.estado === EstadoOrden.Pendiente) {
-      await manager.update(Orden, orden.id, { estado: EstadoOrden.Pagada });
-    }
-    return null;
   }
 
-  private motivoDeRechazo(
-    orden: Orden | null,
-    sesion: Stripe.Checkout.Session,
-  ): string | null {
-    if (!orden) return 'La orden no existe';
-    if (orden.stripeSessionId !== sesion.id) {
-      return 'La sesión de pago no corresponde a la orden';
-    }
-    if (sesion.amount_total !== orden.totalCentavos) {
-      return `El monto no coincide: se esperaban ${orden.totalCentavos} centavos y llegaron ${sesion.amount_total}`;
-    }
-    if (sesion.currency !== 'mxn') {
-      return `La moneda no coincide: se esperaba mxn y llegó ${sesion.currency}`;
-    }
-    if (orden.estado === EstadoOrden.Cancelada) {
-      return 'La orden está cancelada';
-    }
-    return null;
-  }
-
-  private codigoMysql(error: unknown): string | undefined {
-    return error instanceof QueryFailedError
-      ? (error.driverError as { code?: string }).code
-      : undefined;
+  private describirError(error: unknown): string {
+    if (!(error instanceof Error)) return 'error inesperado';
+    // Al no poder conectar, Node puede dar un error sin mensaje, solo con código.
+    return error.message || (error as { code?: string }).code || error.name;
   }
 }

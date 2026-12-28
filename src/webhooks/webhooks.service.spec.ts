@@ -1,3 +1,4 @@
+import { getQueueToken } from '@nestjs/bullmq';
 import {
   BadRequestException,
   InternalServerErrorException,
@@ -6,24 +7,13 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import Stripe from 'stripe';
-import { DataSource, QueryFailedError } from 'typeorm';
-import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
-import { ResultadoWebhook, WebhookEvento } from './webhook-evento.entity.js';
+import { COLA_WEBHOOKS } from './webhooks.cola.js';
 import { WebhooksService } from './webhooks.service.js';
 
 const secreto = 'whsec_prueba';
 const ordenId = '11111111-1111-4111-8111-111111111111';
 // Solo se usa para firmar y verificar: no hace llamadas a Stripe.
 const stripe = new Stripe('sk_test_prueba');
-
-const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
-  ({
-    id: ordenId,
-    totalCentavos: 50000,
-    estado: EstadoOrden.Pendiente,
-    stripeSessionId: 'cs_prueba',
-    ...cambios,
-  }) as Orden;
 
 const avisoFirmado = (
   cambiosSesion: Record<string, unknown> = {},
@@ -41,6 +31,8 @@ const avisoFirmado = (
         payment_status: 'paid',
         amount_total: 50000,
         currency: 'mxn',
+        customer_email: 'ana@ejemplo.com',
+        customer_details: { name: 'Ana', email: 'ana@ejemplo.com' },
         ...cambiosSesion,
       },
     },
@@ -52,25 +44,17 @@ const avisoFirmado = (
   return [Buffer.from(payload), firma];
 };
 
-const errorMysql = (code: string) =>
-  new QueryFailedError(
-    'consulta',
-    [],
-    Object.assign(new Error(code), { code }),
-  );
-
 describe('WebhooksService', () => {
   let servicio: WebhooksService;
-  const manager = { insert: vi.fn(), findOne: vi.fn(), update: vi.fn() };
-  const dataSource = { transaction: vi.fn() };
+  const cola = { add: vi.fn(), on: vi.fn() };
+  const trabajo = { isFailed: vi.fn(), retry: vi.fn() };
   const config = { getOrThrow: vi.fn() };
-  let advertencia: ReturnType<typeof vi.spyOn>;
 
   const crearServicio = async () => {
     const modulo = await Test.createTestingModule({
       providers: [
         WebhooksService,
-        { provide: DataSource, useValue: dataSource },
+        { provide: getQueueToken(COLA_WEBHOOKS), useValue: cola },
         { provide: Stripe, useValue: stripe },
         { provide: ConfigService, useValue: config },
       ],
@@ -80,14 +64,10 @@ describe('WebhooksService', () => {
 
   beforeEach(async () => {
     vi.resetAllMocks();
-    advertencia = vi
-      .spyOn(Logger.prototype, 'warn')
-      .mockImplementation(() => {});
     vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
     config.getOrThrow.mockReturnValue(secreto);
-    dataSource.transaction.mockImplementation(
-      (trabajo: (m: typeof manager) => unknown) => trabajo(manager),
-    );
+    cola.add.mockResolvedValue(trabajo);
+    trabajo.isFailed.mockResolvedValue(false);
     servicio = await crearServicio();
   });
 
@@ -101,106 +81,64 @@ describe('WebhooksService', () => {
     expect((error as Error).message).not.toContain('clave-incorrecta');
   });
 
-  it('marca como pagada la orden pendiente, con bloqueo y en una transacción', async () => {
-    manager.findOne.mockResolvedValue(ordenDePrueba());
-    await servicio.procesar(...avisoFirmado());
-
-    expect(dataSource.transaction).toHaveBeenCalledTimes(1);
-    expect(manager.insert).toHaveBeenCalledExactlyOnceWith(WebhookEvento, {
-      id: 'evt_prueba',
-      tipo: 'checkout.session.completed',
-      ordenId,
-      resultado: ResultadoWebhook.Procesado,
-    });
-    expect(manager.findOne).toHaveBeenCalledWith(Orden, {
-      where: { id: ordenId },
-      lock: { mode: 'pessimistic_write' },
-    });
-    expect(manager.update).toHaveBeenCalledExactlyOnceWith(Orden, ordenId, {
-      estado: EstadoOrden.Pagada,
-    });
-    expect(advertencia).not.toHaveBeenCalled();
-  });
-
-  it('no hace nada más si el aviso ya estaba registrado', async () => {
-    manager.insert.mockRejectedValue(errorMysql('ER_DUP_ENTRY'));
-    await expect(servicio.procesar(...avisoFirmado())).resolves.toBeUndefined();
-    expect(manager.findOne).not.toHaveBeenCalled();
-    expect(manager.update).not.toHaveBeenCalled();
-  });
-
-  it('no cambia una orden que ya estaba pagada', async () => {
-    manager.findOne.mockResolvedValue(
-      ordenDePrueba({ estado: EstadoOrden.Pagada }),
+  it('encola el pago con el id del aviso como jobId y sin datos personales', async () => {
+    await servicio.recibir(...avisoFirmado());
+    expect(cola.add).toHaveBeenCalledExactlyOnceWith(
+      'checkout.session.completed',
+      {
+        id: 'evt_prueba',
+        tipo: 'checkout.session.completed',
+        sesionId: 'cs_prueba',
+        ordenId,
+        montoTotal: 50000,
+        moneda: 'mxn',
+      },
+      { jobId: 'evt_prueba' },
     );
-    await servicio.procesar(...avisoFirmado());
-    expect(manager.insert).toHaveBeenCalledTimes(1);
-    expect(manager.update).not.toHaveBeenCalled();
-  });
-
-  it.each<[string, Orden | null, Record<string, unknown>, string]>([
-    ['la orden no existe', null, {}, 'La orden no existe'],
-    [
-      'la sesión es distinta',
-      ordenDePrueba(),
-      { id: 'cs_otra' },
-      'La sesión de pago no corresponde a la orden',
-    ],
-    [
-      'el monto es distinto',
-      ordenDePrueba(),
-      { amount_total: 100 },
-      'El monto no coincide: se esperaban 50000 centavos y llegaron 100',
-    ],
-    [
-      'la moneda es distinta',
-      ordenDePrueba(),
-      { currency: 'usd' },
-      'La moneda no coincide: se esperaba mxn y llegó usd',
-    ],
-    [
-      'la orden está cancelada',
-      ordenDePrueba({ estado: EstadoOrden.Cancelada }),
-      {},
-      'La orden está cancelada',
-    ],
-  ])('rechaza el aviso si %s', async (_caso, orden, cambios, detalle) => {
-    manager.findOne.mockResolvedValue(orden);
-    await servicio.procesar(...avisoFirmado(cambios));
-    expect(manager.update).toHaveBeenCalledExactlyOnceWith(
-      WebhookEvento,
-      'evt_prueba',
-      { resultado: ResultadoWebhook.Rechazado, detalle },
-    );
-    expect(advertencia).toHaveBeenCalledTimes(1);
+    expect(trabajo.retry).not.toHaveBeenCalled();
   });
 
   it.each([null, 'x'.repeat(200)])(
-    'rechaza sin buscar la orden si la referencia no puede ser una orden',
+    'encola sin orden si la referencia no puede ser una orden',
     async (referencia) => {
-      await servicio.procesar(
+      await servicio.recibir(
         ...avisoFirmado({ client_reference_id: referencia }),
       );
-      expect(manager.insert).toHaveBeenCalledWith(
-        WebhookEvento,
+      expect(cola.add).toHaveBeenCalledWith(
+        expect.anything(),
         expect.objectContaining({ ordenId: null }),
-      );
-      expect(manager.findOne).not.toHaveBeenCalled();
-      expect(manager.update).toHaveBeenCalledExactlyOnceWith(
-        WebhookEvento,
-        'evt_prueba',
-        {
-          resultado: ResultadoWebhook.Rechazado,
-          detalle: 'La orden no existe',
-        },
+        expect.anything(),
       );
     },
   );
 
+  it('reinicia con los intentos en cero un trabajo que ya estaba fallido', async () => {
+    trabajo.isFailed.mockResolvedValue(true);
+    await servicio.recibir(...avisoFirmado());
+    expect(trabajo.retry).toHaveBeenCalledExactlyOnceWith('failed', {
+      resetAttemptsMade: true,
+      resetAttemptsStarted: true,
+    });
+  });
+
+  it('no falla si otro aviso igual reinició el trabajo al mismo tiempo', async () => {
+    trabajo.isFailed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    trabajo.retry.mockRejectedValue(new Error('no está fallido'));
+    await expect(servicio.recibir(...avisoFirmado())).resolves.toBeUndefined();
+  });
+
+  it('responde 500 si no se pudo reiniciar y el trabajo sigue fallido', async () => {
+    trabajo.isFailed.mockResolvedValue(true);
+    trabajo.retry.mockRejectedValue(new Error('error de Redis'));
+    await expect(servicio.recibir(...avisoFirmado())).rejects.toBeInstanceOf(
+      InternalServerErrorException,
+    );
+  });
+
   it('ignora otros tipos de evento y sesiones sin pagar', async () => {
-    await servicio.procesar(...avisoFirmado({}, 'checkout.session.expired'));
-    await servicio.procesar(...avisoFirmado({ payment_status: 'unpaid' }));
-    expect(dataSource.transaction).not.toHaveBeenCalled();
+    await servicio.recibir(...avisoFirmado({}, 'checkout.session.expired'));
+    await servicio.recibir(...avisoFirmado({ payment_status: 'unpaid' }));
+    expect(cola.add).not.toHaveBeenCalled();
   });
 
   it('responde 400 si falta la firma o el cuerpo, o si no son válidos', async () => {
@@ -213,17 +151,16 @@ describe('WebhooksService', () => {
       [alterado, firma],
     ];
     for (const [c, f] of casos) {
-      await expect(servicio.procesar(c, f)).rejects.toBeInstanceOf(
+      await expect(servicio.recibir(c, f)).rejects.toBeInstanceOf(
         BadRequestException,
       );
     }
-    expect(dataSource.transaction).not.toHaveBeenCalled();
+    expect(cola.add).not.toHaveBeenCalled();
   });
 
-  it('responde 500 si falla MySQL', async () => {
-    manager.findOne.mockResolvedValue(ordenDePrueba());
-    manager.update.mockRejectedValue(errorMysql('ER_LOCK_DEADLOCK'));
-    await expect(servicio.procesar(...avisoFirmado())).rejects.toBeInstanceOf(
+  it('responde 500 si Redis no está disponible', async () => {
+    cola.add.mockRejectedValue(new Error('sin conexión'));
+    await expect(servicio.recibir(...avisoFirmado())).rejects.toBeInstanceOf(
       InternalServerErrorException,
     );
   });

@@ -13,7 +13,7 @@ export class WebhooksController {
     @Req() peticion: RawBodyRequest<Request>,
     @Headers('stripe-signature') firma?: string,
   ): Promise<{ recibido: true }> {
-    await this.webhooksService.procesar(peticion.rawBody, firma);
+    await this.webhooksService.recibir(peticion.rawBody, firma);
     return { recibido: true };
   }
 }

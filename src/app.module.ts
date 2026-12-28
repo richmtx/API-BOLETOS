@@ -1,3 +1,4 @@
+import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -26,6 +27,27 @@ import { WebhooksModule } from './webhooks/webhooks.module.js';
           allowPublicKeyRetrieval: process.env.NODE_ENV !== 'production',
         },
       }),
+    }),
+    BullModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        const redis = {
+          host: config.get<string>('REDIS_HOST', '127.0.0.1'),
+          port: Number(config.get<string>('REDIS_PORT', '6379')),
+        };
+        // El worker sí debe esperar a que Redis vuelva: con la conexión de la
+        // cola, un corte durante un trabajo lo deja repitiendo errores sin parar.
+        const opcionesWorker = { connection: redis, skipVersionCheck: false };
+        return {
+          connection: { ...redis, enableOfflineQueue: false },
+          // Sin esto, BullMQ espera a que Redis conecte y la petición se cuelga
+          // aunque enableOfflineQueue sea false. La revisión de versión se omite
+          // porque se haría antes de que la conexión esté lista.
+          skipWaitingForReady: true,
+          skipVersionCheck: true,
+          defaultWorkerOptions: opcionesWorker,
+        };
+      },
     }),
     EventosModule,
     OrdenesModule,
