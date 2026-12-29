@@ -9,6 +9,8 @@ import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import Stripe from 'stripe';
 import { IsNull, MoreThan, Repository } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { leerUrlFrontend } from '../comun/url-frontend.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 
@@ -21,6 +23,7 @@ export class PagosService {
     @InjectRepository(Orden)
     private readonly ordenesRepositorio: Repository<Orden>,
     private readonly stripe: Stripe,
+    private readonly bitacora: BitacoraService,
     config: ConfigService,
   ) {
     this.urlFrontend = leerUrlFrontend(config);
@@ -76,15 +79,26 @@ export class PagosService {
   /** Devuelve false si la orden ya no está pendiente o ya venció. */
   private async guardarSesion(id: string, sesionId: string): Promise<boolean> {
     const vigente = { id, estado: EstadoOrden.Pendiente };
-    const { affected } = await this.ordenesRepositorio.update(
-      [
-        { ...vigente, expiraEn: MoreThan(new Date()) },
-        // Las órdenes anteriores a la expiración nunca vencen.
-        { ...vigente, expiraEn: IsNull() },
-      ],
-      { stripeSessionId: sesionId },
+    const pasos = await this.ordenesRepositorio.manager.transaction(
+      async (manager) => {
+        const { affected } = await manager.update(
+          Orden,
+          [
+            { ...vigente, expiraEn: MoreThan(new Date()) },
+            // Las órdenes anteriores a la expiración nunca vencen.
+            { ...vigente, expiraEn: IsNull() },
+          ],
+          { stripeSessionId: sesionId },
+        );
+        if (affected !== 1) return null;
+        return this.bitacora.anotar(manager, id, [
+          { tipo: TipoPaso.SesionPagoCreada },
+        ]);
+      },
     );
-    return affected === 1;
+    if (!pasos) return false;
+    this.bitacora.publicar(pasos);
+    return true;
   }
 
   private async cerrarSesion(sesionId: string): Promise<void> {

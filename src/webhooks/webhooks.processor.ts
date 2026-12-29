@@ -7,6 +7,8 @@ import {
 import { Logger, OnModuleDestroy } from '@nestjs/common';
 import type { Job, Queue } from 'bullmq';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
+import { BitacoraService, PasoGuardado } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { crearBoletos } from '../boletos/crear-boletos.js';
 import { codigoDeError } from '../comun/codigo-de-error.js';
 import { CorreosService } from '../correos/correos.service.js';
@@ -23,6 +25,7 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
     @InjectQueue(COLA_WEBHOOKS)
     private readonly cola: Queue<AvisoPago>,
     private readonly correosService: CorreosService,
+    private readonly bitacora: BitacoraService,
   ) {
     super();
   }
@@ -42,15 +45,26 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
   async process(trabajo: Job<AvisoPago>): Promise<void> {
     const aviso = trabajo.data;
     let motivoRechazo: string | null;
+    const pasos: PasoGuardado[] = [];
+    if (aviso.ordenId) {
+      // Este trabajo puede empezar antes de que se guarde ese paso: aquí se
+      // asegura que quede antes del pago. Si ya está, no se repite. Va fuera de
+      // la transacción porque dentro no se vería lo que se acaba de guardar.
+      await this.bitacora.registrar(aviso.ordenId, [
+        { tipo: TipoPaso.AvisoRecibido },
+      ]);
+    }
     try {
       motivoRechazo = await this.dataSource.transaction((manager) =>
-        this.registrarPago(manager, aviso),
+        this.registrarPago(manager, aviso, pasos),
       );
     } catch (error) {
       // BullMQ guarda el error en Redis: el original puede traer datos de la
       // consulta o de la conexión, así que solo se conserva su código.
       throw new Error(`No se pudo procesar el aviso: ${codigoDeError(error)}`);
     }
+
+    this.bitacora.publicar(pasos);
 
     // Un rechazo es un trabajo terminado: reintentarlo daría el mismo resultado.
     if (motivoRechazo) {
@@ -94,10 +108,14 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
     );
   }
 
-  /** Devuelve el motivo si el aviso se rechazó, o null si se procesó o ya existía. */
+  /**
+   * Agrega a `pasos` lo que se debe transmitir al confirmar la transacción.
+   * Devuelve el motivo si el aviso se rechazó, o null si se procesó o ya existía.
+   */
   private async registrarPago(
     manager: EntityManager,
     aviso: AvisoPago,
+    pasos: PasoGuardado[],
   ): Promise<string | null> {
     try {
       await manager.insert(WebhookEvento, {
@@ -136,6 +154,12 @@ export class WebhooksProcessor extends WorkerHost implements OnModuleDestroy {
     if (orden?.estado === EstadoOrden.Pendiente) {
       await manager.update(Orden, orden.id, { estado: EstadoOrden.Pagada });
       await crearBoletos(manager, orden);
+      pasos.push(
+        ...(await this.bitacora.anotar(manager, orden.id, [
+          { tipo: TipoPaso.PagoConfirmado },
+          { tipo: TipoPaso.BoletosGenerados },
+        ])),
+      );
     }
     return null;
   }

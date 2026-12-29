@@ -6,7 +6,9 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, IsNull, MoreThan, Repository } from 'typeorm';
+import { BitacoraService, PasoGuardado } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { codigoDeError } from '../comun/codigo-de-error.js';
 import { Evento } from '../eventos/evento.entity.js';
 import { ExpiracionesService } from '../expiraciones/expiraciones.service.js';
@@ -24,6 +26,7 @@ export class OrdenesService {
     @InjectRepository(Orden)
     private readonly ordenesRepositorio: Repository<Orden>,
     private readonly expiracionesService: ExpiracionesService,
+    private readonly bitacora: BitacoraService,
     config: ConfigService,
   ) {
     this.minutosExpiracion = leerMinutosExpiracion(config);
@@ -42,8 +45,9 @@ export class OrdenesService {
     return orden;
   }
 
-  private guardar(datos: CrearOrdenDto): Promise<Orden> {
-    return this.dataSource.transaction(async (manager) => {
+  private async guardar(datos: CrearOrdenDto): Promise<Orden> {
+    let pasos: PasoGuardado[] = [];
+    const guardada = await this.dataSource.transaction(async (manager) => {
       const evento = await manager.findOne(Evento, {
         where: { id: datos.eventoId },
         lock: { mode: 'pessimistic_write' },
@@ -80,9 +84,42 @@ export class OrdenesService {
         totalCentavos,
         estado: EstadoOrden.Pendiente,
         expiraEn: new Date(Date.now() + this.minutosExpiracion * 60_000),
+        fallasCorreoSimuladas: 0,
       });
-      return manager.save(orden);
+      const nueva = await manager.save(orden);
+      pasos = await this.bitacora.anotar(manager, nueva.id, [
+        { tipo: TipoPaso.OrdenApartada },
+      ]);
+      return nueva;
     });
+    this.bitacora.publicar(pasos);
+    return guardada;
+  }
+
+  /** Define cuántos intentos del correo de esta orden fallarán a propósito. */
+  async simularFallasCorreo(
+    id: string,
+    cantidad: number,
+  ): Promise<{ cantidad: number }> {
+    const vigente = { id, estado: EstadoOrden.Pendiente };
+    // La condición va en la consulta por si se paga o vence al mismo tiempo.
+    const { affected } = await this.ordenesRepositorio.update(
+      [
+        { ...vigente, expiraEn: MoreThan(new Date()) },
+        // Las órdenes anteriores a la expiración nunca vencen.
+        { ...vigente, expiraEn: IsNull() },
+      ],
+      { fallasCorreoSimuladas: cantidad },
+    );
+    if (affected !== 1) {
+      const { estado } = await this.buscarPorId(id);
+      throw new ConflictException(
+        estado === EstadoOrden.Pendiente
+          ? 'La orden ya venció'
+          : `La orden no está pendiente: está ${estado}`,
+      );
+    }
+    return { cantidad };
   }
 
   async buscarPorId(id: string): Promise<Orden> {

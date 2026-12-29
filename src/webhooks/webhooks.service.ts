@@ -8,6 +8,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import type { Job, Queue } from 'bullmq';
 import Stripe from 'stripe';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { AvisoPago, COLA_WEBHOOKS } from './webhooks.cola.js';
 
 const LARGO_ID_ORDEN = 36;
@@ -21,6 +23,7 @@ export class WebhooksService {
     @InjectQueue(COLA_WEBHOOKS)
     private readonly cola: Queue<AvisoPago>,
     private readonly stripe: Stripe,
+    private readonly bitacora: BitacoraService,
     config: ConfigService,
   ) {
     this.secreto = config.getOrThrow<string>('STRIPE_WEBHOOK_SECRET');
@@ -65,6 +68,11 @@ export class WebhooksService {
       );
       // Con un 500, Stripe vuelve a mandar el aviso.
       throw new InternalServerErrorException('No se pudo recibir el aviso');
+    }
+
+    // Sin esperarlo, para no retrasar la respuesta a Stripe.
+    if (ordenId) {
+      void this.bitacora.registrar(ordenId, [{ tipo: TipoPaso.AvisoRecibido }]);
     }
   }
 

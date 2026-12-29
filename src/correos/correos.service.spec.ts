@@ -1,6 +1,7 @@
 import { getQueueToken } from '@nestjs/bullmq';
 import { Test } from '@nestjs/testing';
 import { DataSource, IsNull } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Boleto } from '../boletos/boleto.entity.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { COLA_CORREOS, OPCIONES_CORREO } from './correos.cola.js';
@@ -12,6 +13,7 @@ describe('CorreosService', () => {
   let servicio: CorreosService;
   const manager = { existsBy: vi.fn() };
   const cola = { add: vi.fn(), on: vi.fn() };
+  const bitacora = { registrar: vi.fn() };
   const trabajo = { isFailed: vi.fn(), retry: vi.fn() };
 
   const existen = (orden: boolean, boletos: boolean) =>
@@ -29,6 +31,7 @@ describe('CorreosService', () => {
         CorreosService,
         { provide: DataSource, useValue: { manager } },
         { provide: getQueueToken(COLA_CORREOS), useValue: cola },
+        { provide: BitacoraService, useValue: bitacora },
       ],
     }).compile();
     servicio = modulo.get(CorreosService);
@@ -48,6 +51,9 @@ describe('CorreosService', () => {
       { jobId: `correo-${ordenId}` },
     );
     expect(trabajo.retry).not.toHaveBeenCalled();
+    expect(bitacora.registrar).toHaveBeenCalledExactlyOnceWith(ordenId, [
+      { tipo: 'correo_encolado' },
+    ]);
   });
 
   it.each([
@@ -57,12 +63,14 @@ describe('CorreosService', () => {
     existen(orden, boletos);
     await servicio.encolarSiFalta(ordenId);
     expect(cola.add).not.toHaveBeenCalled();
+    expect(bitacora.registrar).not.toHaveBeenCalled();
   });
 
   it('lanza el error si no se pudo encolar', async () => {
     const error = new Error('sin conexión');
     cola.add.mockRejectedValue(error);
     await expect(servicio.encolarSiFalta(ordenId)).rejects.toBe(error);
+    expect(bitacora.registrar).not.toHaveBeenCalled();
   });
 
   it('reinicia un correo que ya había agotado sus intentos', async () => {

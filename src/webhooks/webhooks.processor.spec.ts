@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { Job } from 'bullmq';
 import { DataSource, QueryFailedError } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Boleto } from '../boletos/boleto.entity.js';
 import { CorreosService } from '../correos/correos.service.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
@@ -53,6 +54,8 @@ describe('WebhooksProcessor', () => {
   const manager = { insert: vi.fn(), findOne: vi.fn(), update: vi.fn() };
   const dataSource = { transaction: vi.fn() };
   const correosService = { encolarSiFalta: vi.fn() };
+  const bitacora = { anotar: vi.fn(), publicar: vi.fn(), registrar: vi.fn() };
+  const pasos = [{ id: 1 }, { id: 2 }];
   const conexionCola = { client: { status: 'ready' }, close: vi.fn() };
   const conexionWorker = { close: vi.fn() };
   let advertencia: ReturnType<typeof vi.spyOn>;
@@ -69,11 +72,13 @@ describe('WebhooksProcessor', () => {
     dataSource.transaction.mockImplementation(
       (trabajo: (m: typeof manager) => unknown) => trabajo(manager),
     );
+    bitacora.anotar.mockResolvedValue(pasos);
     const modulo = await Test.createTestingModule({
       providers: [
         WebhooksProcessor,
         { provide: DataSource, useValue: dataSource },
         { provide: CorreosService, useValue: correosService },
+        { provide: BitacoraService, useValue: bitacora },
         {
           provide: getQueueToken(COLA_WEBHOOKS),
           useValue: { getBackend: () => conexionCola },
@@ -126,6 +131,41 @@ describe('WebhooksProcessor', () => {
     );
   });
 
+  it('anota el pago y los boletos en la transacción y los transmite al terminar', async () => {
+    manager.findOne.mockResolvedValue(ordenDePrueba());
+    dataSource.transaction.mockImplementation(
+      async (trabajo: (m: typeof manager) => unknown) => {
+        const resultado = await trabajo(manager);
+        expect(bitacora.publicar).not.toHaveBeenCalled();
+        return resultado;
+      },
+    );
+    await procesador.process(trabajoDePrueba());
+    expect(bitacora.registrar).toHaveBeenCalledExactlyOnceWith(ordenId, [
+      { tipo: 'aviso_recibido' },
+    ]);
+    expect(bitacora.registrar.mock.invocationCallOrder[0]).toBeLessThan(
+      dataSource.transaction.mock.invocationCallOrder[0],
+    );
+    expect(bitacora.anotar).toHaveBeenCalledExactlyOnceWith(manager, ordenId, [
+      { tipo: 'pago_confirmado' },
+      { tipo: 'boletos_generados' },
+    ]);
+    expect(bitacora.publicar).toHaveBeenCalledExactlyOnceWith(pasos);
+  });
+
+  it('no transmite nada si la transacción no se pudo confirmar', async () => {
+    manager.findOne.mockResolvedValue(ordenDePrueba());
+    dataSource.transaction.mockImplementation(
+      async (trabajo: (m: typeof manager) => unknown) => {
+        await trabajo(manager);
+        throw errorMysql('ER_LOCK_DEADLOCK');
+      },
+    );
+    await expect(procesador.process(trabajoDePrueba())).rejects.toThrow();
+    expect(bitacora.publicar).not.toHaveBeenCalled();
+  });
+
   it('no encola el correo si no se pudieron crear los boletos', async () => {
     manager.findOne.mockResolvedValue(ordenDePrueba());
     manager.insert
@@ -155,6 +195,7 @@ describe('WebhooksProcessor', () => {
     expect(manager.findOne).not.toHaveBeenCalled();
     expect(manager.update).not.toHaveBeenCalled();
     expect(manager.insert).toHaveBeenCalledTimes(1);
+    expect(bitacora.anotar).not.toHaveBeenCalled();
     expect(correosService.encolarSiFalta).toHaveBeenCalledExactlyOnceWith(
       ordenId,
     );
@@ -166,6 +207,7 @@ describe('WebhooksProcessor', () => {
     );
     await procesador.process(trabajoDePrueba());
     expect(manager.insert).toHaveBeenCalledTimes(1);
+    expect(bitacora.anotar).not.toHaveBeenCalled();
     expect(manager.update).not.toHaveBeenCalled();
   });
 
@@ -208,6 +250,7 @@ describe('WebhooksProcessor', () => {
         { resultado: ResultadoWebhook.Rechazado, detalle },
       );
       expect(advertencia).toHaveBeenCalledTimes(1);
+      expect(bitacora.anotar).not.toHaveBeenCalled();
     },
   );
 

@@ -75,6 +75,15 @@ export class Orden {
   })
   expiraEn: Date | null;
 
+  // Cuántos intentos del correo fallan a propósito, para la demostración.
+  @Column({
+    name: 'fallas_correo_simuladas',
+    type: 'tinyint',
+    unsigned: true,
+    default: 0,
+  })
+  fallasCorreoSimuladas: number;
+
   @CreateDateColumn({ name: 'creado_en' })
   creadoEn: Date;
 

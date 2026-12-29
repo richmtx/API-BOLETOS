@@ -4,9 +4,14 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import type { Job } from 'bullmq';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Boleto } from '../boletos/boleto.entity.js';
 import { Orden } from '../ordenes/orden.entity.js';
-import { COLA_CORREOS, CorreoBoletos } from './correos.cola.js';
+import {
+  COLA_CORREOS,
+  CorreoBoletos,
+  OPCIONES_CORREO,
+} from './correos.cola.js';
 import { CorreosProcessor } from './correos.processor.js';
 import { TRANSPORTE_CORREO } from './transporte-correo.js';
 
@@ -19,6 +24,7 @@ const ordenDePrueba = (cambios: Partial<Orden> = {}): Orden =>
     correoComprador: 'ana@prueba.test',
     totalCentavos: 100000,
     correoEnviadoEn: null,
+    fallasCorreoSimuladas: 0,
     evento: {
       nombre: 'Concierto de prueba',
       lugar: 'Auditorio',
@@ -33,13 +39,21 @@ const trabajoDePrueba = (
   ({
     id: `correo-${ordenId}`,
     data: { ordenId },
-    opts: { attempts: 8 },
+    attemptsMade: 0,
+    opts: OPCIONES_CORREO,
     ...cambios,
   }) as Job<CorreoBoletos>;
 
 describe('CorreosProcessor', () => {
   let procesador: CorreosProcessor;
-  const ordenes = { findOneOrFail: vi.fn(), update: vi.fn() };
+  const manager = { update: vi.fn() };
+  const ordenes = {
+    findOneOrFail: vi.fn(),
+    manager: { transaction: vi.fn() },
+  };
+  const bitacora = { anotar: vi.fn(), publicar: vi.fn(), registrar: vi.fn() };
+  const pasos = [{ id: 1 }];
+  let modoDemo: string;
   const boletos = { find: vi.fn() };
   const transporte = { sendMail: vi.fn() };
   const conexionCola = { client: { status: 'ready' }, close: vi.fn() };
@@ -51,11 +65,21 @@ describe('CorreosProcessor', () => {
     registroError = vi
       .spyOn(Logger.prototype, 'error')
       .mockImplementation(() => {});
+    modoDemo = 'true';
     ordenes.findOneOrFail.mockResolvedValue(ordenDePrueba());
+    ordenes.manager.transaction.mockImplementation(
+      (trabajo: (m: typeof manager) => unknown) => trabajo(manager),
+    );
+    bitacora.anotar.mockResolvedValue(pasos);
+    bitacora.registrar.mockResolvedValue(undefined);
     boletos.find.mockResolvedValue([
       { codigo: 'BOL-AAAA-BBBB-CCCC' },
       { codigo: 'BOL-DDDD-EEEE-FFFF' },
     ]);
+    procesador = await crearProcesador();
+  });
+
+  const crearProcesador = async () => {
     const modulo = await Test.createTestingModule({
       providers: [
         CorreosProcessor,
@@ -68,12 +92,16 @@ describe('CorreosProcessor', () => {
         },
         {
           provide: ConfigService,
-          useValue: { get: (_llave: string, defecto: string) => defecto },
+          useValue: {
+            get: (llave: string, defecto: string) =>
+              llave === 'MODO_DEMO' ? modoDemo : defecto,
+          },
         },
+        { provide: BitacoraService, useValue: bitacora },
       ],
     }).compile();
-    procesador = modulo.get(CorreosProcessor);
-  });
+    return modulo.get(CorreosProcessor);
+  };
 
   afterEach(() => vi.restoreAllMocks());
 
@@ -89,13 +117,85 @@ describe('CorreosProcessor', () => {
       messageId: `<boletos-${ordenId}@boletera.local>`,
     });
     expect(correo.attachments).toHaveLength(2);
-    expect(ordenes.update).toHaveBeenCalledExactlyOnceWith(ordenId, {
+    expect(manager.update).toHaveBeenCalledExactlyOnceWith(Orden, ordenId, {
       correoEnviadoEn: expect.any(Date),
     });
     expect(transporte.sendMail.mock.invocationCallOrder[0]).toBeLessThan(
-      ordenes.update.mock.invocationCallOrder[0],
+      manager.update.mock.invocationCallOrder[0],
     );
   });
+
+  it('anota correo_enviado con la fecha y lo transmite al terminar', async () => {
+    ordenes.manager.transaction.mockImplementation(
+      async (trabajo: (m: typeof manager) => unknown) => {
+        const resultado = await trabajo(manager);
+        expect(bitacora.publicar).not.toHaveBeenCalled();
+        return resultado;
+      },
+    );
+    await procesador.process(trabajoDePrueba());
+    expect(bitacora.anotar).toHaveBeenCalledExactlyOnceWith(manager, ordenId, [
+      { tipo: 'correo_encolado' },
+      { tipo: 'correo_enviado' },
+    ]);
+    expect(bitacora.publicar).toHaveBeenCalledExactlyOnceWith(pasos);
+  });
+
+  it('con 3 fallas simuladas falla 3 veces sin conectarse y luego envía', async () => {
+    ordenes.findOneOrFail.mockResolvedValue(
+      ordenDePrueba({ fallasCorreoSimuladas: 3 }),
+    );
+    for (const attemptsMade of [0, 1, 2]) {
+      await expect(
+        procesador.process(trabajoDePrueba({ attemptsMade })),
+      ).rejects.toMatchObject({ code: 'FALLA_SIMULADA' });
+    }
+    expect(transporte.sendMail).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
+
+    await procesador.process(trabajoDePrueba({ attemptsMade: 3 }));
+    expect(transporte.sendMail).toHaveBeenCalledTimes(1);
+  });
+
+  it('con MODO_DEMO=false ignora las fallas simuladas', async () => {
+    modoDemo = 'false';
+    ordenes.findOneOrFail.mockResolvedValue(
+      ordenDePrueba({ fallasCorreoSimuladas: 3 }),
+    );
+    await (await crearProcesador()).process(trabajoDePrueba());
+    expect(transporte.sendMail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['FALLA_SIMULADA', true, undefined],
+    ['ESOCKET', false, undefined],
+    ['ESOCKET', false, 1_800_000_000_000],
+  ])(
+    'registra correo_fallido con código %s, simulado %s y fin %s',
+    async (code, simulado, finishedOn) => {
+      const ahora = 1_800_000_000_000;
+      vi.spyOn(Date, 'now').mockReturnValue(ahora);
+      procesador.alFallar(
+        trabajoDePrueba({ attemptsMade: 2, finishedOn }),
+        Object.assign(new Error(`No se pudo enviar el correo: ${code}`), {
+          code,
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(bitacora.registrar).toHaveBeenCalledExactlyOnceWith(ordenId, [
+          { tipo: 'correo_encolado' },
+          {
+            tipo: 'correo_fallido',
+            intento: 2,
+            intentosTotales: 8,
+            proximoIntentoEn: finishedOn ? null : new Date(ahora + 10_000),
+            codigoError: code,
+            simulado,
+          },
+        ]),
+      );
+    },
+  );
 
   it('no envía nada si el correo ya se había enviado', async () => {
     ordenes.findOneOrFail.mockResolvedValue(
@@ -103,7 +203,7 @@ describe('CorreosProcessor', () => {
     );
     await procesador.process(trabajoDePrueba());
     expect(transporte.sendMail).not.toHaveBeenCalled();
-    expect(ordenes.update).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 
   it('si falla el envío lanza solo el código y no marca el correo', async () => {
@@ -117,7 +217,7 @@ describe('CorreosProcessor', () => {
       'No se pudo enviar el correo: ESOCKET',
     );
     expect((error as Error).stack).not.toContain('ana@prueba.test');
-    expect(ordenes.update).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 
   it('registra el trabajo, el intento, el total y el código', () => {

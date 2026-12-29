@@ -7,6 +7,7 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import Stripe from 'stripe';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Evento } from '../eventos/evento.entity.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { PagosService } from './pagos.service.js';
@@ -47,7 +48,13 @@ const vigente = [
 
 describe('PagosService', () => {
   let servicio: PagosService;
-  const repositorio = { findOne: vi.fn(), update: vi.fn() };
+  const manager = { update: vi.fn() };
+  const repositorio = {
+    findOne: vi.fn(),
+    manager: { transaction: vi.fn() },
+  };
+  const bitacora = { anotar: vi.fn(), publicar: vi.fn() };
+  const pasos = [{ id: 1 }];
   const sesiones = { create: vi.fn(), retrieve: vi.fn(), expire: vi.fn() };
   const config = {
     get: (_clave: string, porDefecto: string) => porDefecto,
@@ -55,12 +62,17 @@ describe('PagosService', () => {
 
   beforeEach(async () => {
     vi.resetAllMocks();
-    repositorio.update.mockResolvedValue({ affected: 1 });
+    manager.update.mockResolvedValue({ affected: 1 });
+    repositorio.manager.transaction.mockImplementation(
+      (trabajo: (m: typeof manager) => unknown) => trabajo(manager),
+    );
+    bitacora.anotar.mockResolvedValue(pasos);
     const modulo = await Test.createTestingModule({
       providers: [
         PagosService,
         { provide: getRepositoryToken(Orden), useValue: repositorio },
         { provide: Stripe, useValue: { checkout: { sessions: sesiones } } },
+        { provide: BitacoraService, useValue: bitacora },
         { provide: ConfigService, useValue: config },
       ],
     })
@@ -102,9 +114,26 @@ describe('PagosService', () => {
       { idempotencyKey: `${ordenId}-inicial` },
     );
     expect(sesiones.retrieve).not.toHaveBeenCalled();
-    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(vigente, {
+    expect(manager.update).toHaveBeenCalledExactlyOnceWith(Orden, vigente, {
       stripeSessionId: 'cs_nueva',
     });
+  });
+
+  it('anota sesion_pago_creada en la transacción y la transmite al terminar', async () => {
+    repositorio.findOne.mockResolvedValue(ordenDePrueba());
+    sesiones.create.mockResolvedValue({ id: 'cs_nueva', url: 'url-nueva' });
+    repositorio.manager.transaction.mockImplementation(
+      async (trabajo: (m: typeof manager) => unknown) => {
+        const resultado = await trabajo(manager);
+        expect(bitacora.publicar).not.toHaveBeenCalled();
+        return resultado;
+      },
+    );
+    await servicio.crear(ordenId);
+    expect(bitacora.anotar).toHaveBeenCalledExactlyOnceWith(manager, ordenId, [
+      { tipo: 'sesion_pago_creada' },
+    ]);
+    expect(bitacora.publicar).toHaveBeenCalledExactlyOnceWith(pasos);
   });
 
   it('reutiliza la url de una sesión abierta', async () => {
@@ -122,7 +151,7 @@ describe('PagosService', () => {
     });
     expect(sesiones.retrieve).toHaveBeenCalledWith('cs_abierta');
     expect(sesiones.create).not.toHaveBeenCalled();
-    expect(repositorio.update).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 
   it('responde 409 si la sesión ya está completa', async () => {
@@ -141,7 +170,7 @@ describe('PagosService', () => {
       ),
     );
     expect(sesiones.create).not.toHaveBeenCalled();
-    expect(repositorio.update).not.toHaveBeenCalled();
+    expect(manager.update).not.toHaveBeenCalled();
   });
 
   it('crea otra sesión si la anterior expiró', async () => {
@@ -161,7 +190,7 @@ describe('PagosService', () => {
     expect(sesiones.create).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
       idempotencyKey: `${ordenId}-cs_expirada`,
     });
-    expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(vigente, {
+    expect(manager.update).toHaveBeenCalledExactlyOnceWith(Orden, vigente, {
       stripeSessionId: 'cs_nueva',
     });
   });
@@ -211,13 +240,14 @@ describe('PagosService', () => {
     'cierra la sesión nueva y responde 409 si la orden venció mientras tanto%s',
     async (_caso, prepararCierre) => {
       repositorio.findOne.mockResolvedValue(ordenDePrueba());
-      repositorio.update.mockResolvedValue({ affected: 0 });
+      manager.update.mockResolvedValue({ affected: 0 });
       sesiones.create.mockResolvedValue({ id: 'cs_nueva', url: 'url-nueva' });
       prepararCierre();
       await expect(servicio.crear(ordenId)).rejects.toBeInstanceOf(
         ConflictException,
       );
       expect(sesiones.expire).toHaveBeenCalledExactlyOnceWith('cs_nueva');
+      expect(bitacora.anotar).not.toHaveBeenCalled();
     },
   );
 
@@ -257,7 +287,7 @@ describe('PagosService', () => {
           'No se pudo procesar el pago con Stripe. Intenta de nuevo más tarde',
         ),
       );
-      expect(repositorio.update).not.toHaveBeenCalled();
+      expect(manager.update).not.toHaveBeenCalled();
     },
   );
 });

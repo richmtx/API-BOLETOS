@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Evento } from '../eventos/evento.entity.js';
 import { ExpiracionesService } from '../expiraciones/expiraciones.service.js';
 import { CrearOrdenDto } from './dto/crear-orden.dto.js';
@@ -43,7 +44,8 @@ describe('OrdenesService', () => {
       trabajo(manager),
     ),
   };
-  const repositorio = { findOneBy: vi.fn() };
+  const repositorio = { findOneBy: vi.fn(), update: vi.fn() };
+  const bitacora = { anotar: vi.fn(), publicar: vi.fn() };
   const expiraciones = { programar: vi.fn() };
   const config = { get: () => '30' };
 
@@ -55,6 +57,7 @@ describe('OrdenesService', () => {
         { provide: DataSource, useValue: dataSource },
         { provide: getRepositoryToken(Orden), useValue: repositorio },
         { provide: ExpiracionesService, useValue: expiraciones },
+        { provide: BitacoraService, useValue: bitacora },
         { provide: ConfigService, useValue: config },
       ],
     }).compile();
@@ -103,6 +106,24 @@ describe('OrdenesService', () => {
     expect(expiraciones.programar).toHaveBeenCalledExactlyOnceWith(orden);
   });
 
+  it('anota orden_apartada en la transacción y la transmite al terminar', async () => {
+    const pasos = [{ id: 1 }];
+    bitacora.anotar.mockResolvedValueOnce(pasos);
+    manager.findOne.mockResolvedValue(eventoDePrueba());
+    dataSource.transaction.mockImplementationOnce(async (trabajo) => {
+      const guardada = await trabajo(manager);
+      expect(bitacora.anotar).toHaveBeenCalledExactlyOnceWith(
+        manager,
+        'uuid-de-prueba',
+        [{ tipo: 'orden_apartada' }],
+      );
+      expect(bitacora.publicar).not.toHaveBeenCalled();
+      return guardada;
+    });
+    await servicio.crear(datosOrden());
+    expect(bitacora.publicar).toHaveBeenCalledExactlyOnceWith(pasos);
+  });
+
   it('crea la orden aunque Redis falle, y registra una advertencia', async () => {
     const advertencia = vi
       .spyOn(Logger.prototype, 'warn')
@@ -144,6 +165,46 @@ describe('OrdenesService', () => {
     );
     expect(manager.update).not.toHaveBeenCalled();
     expect(manager.save).not.toHaveBeenCalled();
+  });
+
+  describe('simularFallasCorreo', () => {
+    it('guarda la cantidad solo si la orden sigue pendiente y sin vencer', async () => {
+      repositorio.update.mockResolvedValue({ affected: 1 });
+      await expect(servicio.simularFallasCorreo('a', 3)).resolves.toEqual({
+        cantidad: 3,
+      });
+      const vigente = { id: 'a', estado: EstadoOrden.Pendiente };
+      expect(repositorio.update).toHaveBeenCalledExactlyOnceWith(
+        [
+          {
+            ...vigente,
+            expiraEn: expect.objectContaining({ type: 'moreThan' }),
+          },
+          { ...vigente, expiraEn: expect.objectContaining({ type: 'isNull' }) },
+        ],
+        { fallasCorreoSimuladas: 3 },
+      );
+    });
+
+    it.each([
+      [EstadoOrden.Pendiente, 'La orden ya venció'],
+      [EstadoOrden.Pagada, 'La orden no está pendiente: está pagada'],
+      [EstadoOrden.Cancelada, 'La orden no está pendiente: está cancelada'],
+    ])('responde 409 si no se pudo y está %s', async (estado, mensaje) => {
+      repositorio.update.mockResolvedValue({ affected: 0 });
+      repositorio.findOneBy.mockResolvedValue({ id: 'a', estado });
+      await expect(servicio.simularFallasCorreo('a', 1)).rejects.toThrow(
+        new ConflictException(mensaje),
+      );
+    });
+
+    it('responde 404 si la orden no existe', async () => {
+      repositorio.update.mockResolvedValue({ affected: 0 });
+      repositorio.findOneBy.mockResolvedValue(null);
+      await expect(servicio.simularFallasCorreo('a', 1)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
   });
 
   it('buscarPorId responde 404 si la orden no existe', async () => {

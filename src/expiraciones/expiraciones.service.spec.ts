@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import Stripe from 'stripe';
 import { DataSource } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { Evento } from '../eventos/evento.entity.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { COLA_EXPIRACIONES, OPCIONES_EXPIRACION } from './expiraciones.cola.js';
@@ -35,6 +36,8 @@ describe('ExpiracionesService', () => {
   const manager = { findOne: vi.fn(), update: vi.fn(), increment: vi.fn() };
   const dataSource = { manager: lectura, transaction: vi.fn() };
   const sesiones = { retrieve: vi.fn(), expire: vi.fn() };
+  const bitacora = { anotar: vi.fn(), publicar: vi.fn() };
+  const pasos = [{ id: 1 }];
   const redis = { status: 'ready', on: vi.fn() };
   const cola = {
     add: vi.fn(),
@@ -65,11 +68,16 @@ describe('ExpiracionesService', () => {
       'boletosDisponibles',
       3,
     );
+    expect(bitacora.anotar).toHaveBeenCalledExactlyOnceWith(manager, ordenId, [
+      { tipo: 'orden_expirada' },
+    ]);
+    expect(bitacora.publicar).toHaveBeenCalledExactlyOnceWith(pasos);
   };
 
   const esperarSinCambios = () => {
     expect(manager.update).not.toHaveBeenCalled();
     expect(manager.increment).not.toHaveBeenCalled();
+    expect(bitacora.anotar).not.toHaveBeenCalled();
   };
 
   beforeEach(async () => {
@@ -84,11 +92,13 @@ describe('ExpiracionesService', () => {
     dataSource.transaction.mockImplementation(
       (trabajo: (m: typeof manager) => unknown) => trabajo(manager),
     );
+    bitacora.anotar.mockResolvedValue(pasos);
     const modulo = await Test.createTestingModule({
       providers: [
         ExpiracionesService,
         { provide: DataSource, useValue: dataSource },
         { provide: Stripe, useValue: { checkout: { sessions: sesiones } } },
+        { provide: BitacoraService, useValue: bitacora },
         { provide: getQueueToken(COLA_EXPIRACIONES), useValue: cola },
       ],
     }).compile();
@@ -241,6 +251,7 @@ describe('ExpiracionesService', () => {
       preparar(ordenDePrueba());
       manager.increment.mockRejectedValue(falla);
       await expect(servicio.expirar(ordenId)).rejects.toBe(falla);
+      expect(bitacora.publicar).not.toHaveBeenCalled();
     });
   });
 

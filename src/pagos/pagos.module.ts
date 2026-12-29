@@ -2,12 +2,13 @@ import { Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import Stripe from 'stripe';
+import { BitacoraModule } from '../bitacora/bitacora.module.js';
 import { Orden } from '../ordenes/orden.entity.js';
 import { PagosController } from './pagos.controller.js';
 import { PagosService } from './pagos.service.js';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([Orden])],
+  imports: [TypeOrmModule.forFeature([Orden]), BitacoraModule],
   controllers: [PagosController],
   providers: [
     PagosService,

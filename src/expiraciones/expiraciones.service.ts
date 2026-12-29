@@ -3,6 +3,8 @@ import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import type { Queue } from 'bullmq';
 import Stripe from 'stripe';
 import { DataSource, LessThanOrEqual } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { codigoDeError } from '../comun/codigo-de-error.js';
 import { Evento } from '../eventos/evento.entity.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
@@ -28,6 +30,7 @@ export class ExpiracionesService implements OnApplicationBootstrap {
   constructor(
     private readonly dataSource: DataSource,
     private readonly stripe: Stripe,
+    private readonly bitacora: BitacoraService,
     @InjectQueue(COLA_EXPIRACIONES)
     private readonly cola: Queue<ExpiracionOrden>,
   ) {
@@ -144,14 +147,14 @@ export class ExpiracionesService implements OnApplicationBootstrap {
     ordenId: string,
     sesionRevisada: string | null,
   ): Promise<void> {
-    await this.dataSource.transaction(async (manager) => {
+    const pasos = await this.dataSource.transaction(async (manager) => {
       const orden = await manager.findOne(Orden, {
         where: { id: ordenId },
         lock: { mode: 'pessimistic_write' },
       });
       // Con el bloqueo, solo la primera expiración la encuentra pendiente: así
       // los boletos se devuelven una sola vez.
-      if (orden?.estado !== EstadoOrden.Pendiente) return;
+      if (orden?.estado !== EstadoOrden.Pendiente) return [];
       if (orden.stripeSessionId !== sesionRevisada) {
         throw Object.assign(new Error('La sesión de pago cambió'), {
           code: 'SESION_CAMBIADA',
@@ -165,6 +168,10 @@ export class ExpiracionesService implements OnApplicationBootstrap {
         'boletosDisponibles',
         orden.cantidad,
       );
+      return this.bitacora.anotar(manager, ordenId, [
+        { tipo: TipoPaso.OrdenExpirada },
+      ]);
     });
+    this.bitacora.publicar(pasos);
   }
 }

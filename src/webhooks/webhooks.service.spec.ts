@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import Stripe from 'stripe';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
 import { COLA_WEBHOOKS } from './webhooks.cola.js';
 import { WebhooksService } from './webhooks.service.js';
 
@@ -49,6 +50,7 @@ describe('WebhooksService', () => {
   const cola = { add: vi.fn(), on: vi.fn() };
   const trabajo = { isFailed: vi.fn(), retry: vi.fn() };
   const config = { getOrThrow: vi.fn() };
+  const bitacora = { registrar: vi.fn() };
 
   const crearServicio = async () => {
     const modulo = await Test.createTestingModule({
@@ -56,6 +58,7 @@ describe('WebhooksService', () => {
         WebhooksService,
         { provide: getQueueToken(COLA_WEBHOOKS), useValue: cola },
         { provide: Stripe, useValue: stripe },
+        { provide: BitacoraService, useValue: bitacora },
         { provide: ConfigService, useValue: config },
       ],
     }).compile();
@@ -98,6 +101,17 @@ describe('WebhooksService', () => {
     expect(trabajo.retry).not.toHaveBeenCalled();
   });
 
+  it('registra aviso_recibido después de encolar, sin esperar a la bitácora', async () => {
+    bitacora.registrar.mockReturnValue(new Promise(() => {}));
+    await servicio.recibir(...avisoFirmado());
+    expect(bitacora.registrar).toHaveBeenCalledExactlyOnceWith(ordenId, [
+      { tipo: 'aviso_recibido' },
+    ]);
+    expect(cola.add.mock.invocationCallOrder[0]).toBeLessThan(
+      bitacora.registrar.mock.invocationCallOrder[0],
+    );
+  });
+
   it.each([null, 'x'.repeat(200)])(
     'encola sin orden si la referencia no puede ser una orden',
     async (referencia) => {
@@ -109,6 +123,7 @@ describe('WebhooksService', () => {
         expect.objectContaining({ ordenId: null }),
         expect.anything(),
       );
+      expect(bitacora.registrar).not.toHaveBeenCalled();
     },
   );
 
@@ -163,5 +178,6 @@ describe('WebhooksService', () => {
     await expect(servicio.recibir(...avisoFirmado())).rejects.toBeInstanceOf(
       InternalServerErrorException,
     );
+    expect(bitacora.registrar).not.toHaveBeenCalled();
   });
 });

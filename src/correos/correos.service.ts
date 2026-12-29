@@ -2,6 +2,8 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import type { Job, Queue } from 'bullmq';
 import { DataSource, IsNull } from 'typeorm';
+import { BitacoraService } from '../bitacora/bitacora.service.js';
+import { TipoPaso } from '../bitacora/paso-orden.entity.js';
 import { Boleto } from '../boletos/boleto.entity.js';
 import { EstadoOrden, Orden } from '../ordenes/orden.entity.js';
 import { COLA_CORREOS, CorreoBoletos } from './correos.cola.js';
@@ -14,6 +16,7 @@ export class CorreosService {
     private readonly dataSource: DataSource,
     @InjectQueue(COLA_CORREOS)
     private readonly cola: Queue<CorreoBoletos>,
+    private readonly bitacora: BitacoraService,
   ) {
     this.cola.on('error', (error: Error & { code?: string }) =>
       this.logger.error(
@@ -43,6 +46,7 @@ export class CorreosService {
     if (await trabajo.isFailed()) {
       await this.reiniciar(trabajo);
     }
+    void this.bitacora.registrar(ordenId, [{ tipo: TipoPaso.CorreoEncolado }]);
   }
 
   private async reiniciar(trabajo: Job<CorreoBoletos>): Promise<void> {
