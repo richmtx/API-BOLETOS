@@ -116,7 +116,13 @@ describe('CorreosProcessor', () => {
       subject: 'Tus boletos para Concierto de prueba',
       messageId: `<boletos-${ordenId}@boletera.local>`,
     });
-    expect(correo.attachments).toHaveLength(2);
+    const qr = correo.attachments.filter((adjunto: { filename: string }) =>
+      adjunto.filename.startsWith('boleto-'),
+    );
+    expect(qr).toHaveLength(2);
+    expect(correo.html).toContain(
+      `href="http://localhost:4200/ordenes/${ordenId}"`,
+    );
     expect(manager.update).toHaveBeenCalledExactlyOnceWith(Orden, ordenId, {
       correoEnviadoEn: expect.any(Date),
     });

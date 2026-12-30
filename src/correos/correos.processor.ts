@@ -16,6 +16,7 @@ import { Boleto } from '../boletos/boleto.entity.js';
 import { listarBoletos } from '../boletos/listar-boletos.js';
 import { codigoDeError } from '../comun/codigo-de-error.js';
 import { leerModoDemo } from '../comun/modo-demo.js';
+import { leerUrlFrontend } from '../comun/url-frontend.js';
 import { Orden } from '../ordenes/orden.entity.js';
 import {
   calcularProximoIntento,
@@ -32,6 +33,7 @@ export class CorreosProcessor extends WorkerHost implements OnModuleDestroy {
   private readonly logger = new Logger(CorreosProcessor.name);
   private readonly remitente: string;
   private readonly modoDemo: boolean;
+  private readonly urlFrontend: string;
 
   constructor(
     @InjectRepository(Orden)
@@ -51,6 +53,7 @@ export class CorreosProcessor extends WorkerHost implements OnModuleDestroy {
       'Boletera <boletos@boletera.local>',
     );
     this.modoDemo = leerModoDemo(config);
+    this.urlFrontend = leerUrlFrontend(config);
   }
 
   /** Con Redis caído, BullMQ esperaría la conexión y la API nunca se apagaría. */
@@ -143,7 +146,7 @@ export class CorreosProcessor extends WorkerHost implements OnModuleDestroy {
     const boletos = await listarBoletos(this.boletosRepositorio, ordenId);
 
     await this.transporte.sendMail({
-      ...(await crearCorreoBoletos(orden, boletos)),
+      ...(await crearCorreoBoletos(orden, boletos, this.urlFrontend)),
       from: this.remitente,
       // Como objeto, nodemailer no interpreta el nombre como otra dirección.
       to: { name: orden.nombreComprador, address: orden.correoComprador },
